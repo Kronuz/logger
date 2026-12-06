@@ -221,6 +221,8 @@ struct alignas(64) ClockOffset {
 };
 ClockOffset clock_offset;
 constexpr std::int64_t kClockResync = 20'000'000;   // ns
+constexpr std::int64_t kClockBracket = 20'000;      // ns: the widest steady bracket kept at once
+constexpr int kClockTries = 8;
 }  // namespace
 
 std::chrono::system_clock::time_point
@@ -232,13 +234,21 @@ logger_detail::system_at(std::chrono::steady_clock::time_point now)
 	// A reading a few ns older than the measurement (another thread measured meanwhile) is as good as one after it.
 	const bool fresh = at != std::numeric_limits<std::int64_t>::min() && n - at < kClockResync && at - n < kClockResync;
 	if (!fresh) {   // never measured, or the measurement is 20 ms old
-		const auto before = logger_detail::steady_now();
-		const auto wall = system_clock::now();
-		const auto after = logger_detail::steady_now();
-		const std::int64_t b = duration_cast<nanoseconds>(before.time_since_epoch()).count();
-		const std::int64_t a = duration_cast<nanoseconds>(after.time_since_epoch()).count();
-		const std::int64_t w = duration_cast<nanoseconds>(wall.time_since_epoch()).count();
-		const std::int64_t mid = b + (a - b) / 2;
+		// The wall reading sits between two steady ones, so the offset is off by up to half their gap: a
+		// thread preempted between them measures again, and the narrowest of a few tries is kept.
+		std::int64_t w = 0, mid = 0, gap = std::numeric_limits<std::int64_t>::max();
+		for (int i = 0; i < kClockTries && gap > kClockBracket; ++i) {
+			const auto before = logger_detail::steady_now();
+			const auto wall = system_clock::now();
+			const auto after = logger_detail::steady_now();
+			const std::int64_t b = duration_cast<nanoseconds>(before.time_since_epoch()).count();
+			const std::int64_t a = duration_cast<nanoseconds>(after.time_since_epoch()).count();
+			if (a - b < gap) {
+				gap = a - b;
+				w = duration_cast<nanoseconds>(wall.time_since_epoch()).count();
+				mid = b + gap / 2;
+			}
+		}
 		clock_offset.offset.store(w - mid, std::memory_order_relaxed);
 		clock_offset.at.store(mid, std::memory_order_relaxed);
 		// The reading may be older than this measurement (the LOG thread converts a queued line's stamp).
